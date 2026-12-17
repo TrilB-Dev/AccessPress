@@ -18,9 +18,11 @@ return array(
     'PHPCSStandards\\Composer\\Plugin\\Installers\\PHPCodeSniffer\\' => array($vendorDir . '/dealerdirect/phpcodesniffer-composer-installer/src'),
     'Nyholm\\Psr7\\' => array($vendorDir . '/nyholm/psr7/src'),
     'Mockery\\' => array($vendorDir . '/mockery/mockery/library/Mockery'),
-    'Doctrine\\Instantiator\\' => array($vendorDir . '/doctrine/instantiator/src/Doctrine/Instantiator'),
+    'Doctrine\\Instantiator\\' => array($vendorDir . '/doctrine/instantiator/src'),
     'Defuse\\Crypto\\' => array($vendorDir . '/defuse/php-encryption/src'),
     'DeepCopy\\' => array($vendorDir . '/myclabs/deep-copy/src/DeepCopy'),
+    'DataTables\\' => array($vendorDir . '/datatables.net/editor-php'),
     'Brain\\Monkey\\' => array($vendorDir . '/brain/monkey/src'),
+    'Bbsnly\\ChartJs\\' => array($vendorDir . '/bbsnly/chartjs-php/src'),
     'AccessPress\\' => array($baseDir . '/src'),
 );

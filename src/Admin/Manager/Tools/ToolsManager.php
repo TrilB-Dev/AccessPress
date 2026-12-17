@@ -169,10 +169,7 @@ class ToolsManager extends Manager {
 	 * @return void
 	 */
 	public function register_assets( Assets $assets ): void {
-		$this->register_page_assets( $assets, array( 'accesspress-tools' ), 'tools' );
-		if ( isset( $this->reset_manager ) ) {
-			$this->reset_manager->register_assets( $assets );
-		}
+		$this->register_group_assets( $assets, array( 'tools' ), 'tools' );
 	}
 	/**
 	 * Returns the title for the given tool.

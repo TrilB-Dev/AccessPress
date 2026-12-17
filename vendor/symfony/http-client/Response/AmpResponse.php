@@ -18,6 +18,7 @@ use Amp\Future;
 use Amp\Http\Client\HttpException;
 use Amp\Http\Client\Request;
 use Amp\Http\Client\Response;
+use Amp\Http\Client\Trailers;
 use Psr\Log\LoggerInterface;
 use Revolt\EventLoop;
 use Symfony\Component\HttpClient\Chunk\FirstChunk;
@@ -43,6 +44,8 @@ final class AmpResponse implements ResponseInterface, StreamableInterface
 {
     use CommonResponseTrait;
     use TransportResponseTrait;
+
+    private const MAX_PENDING_SIZE = 1048576;
 
     private static string $nextId = 'a';
 
@@ -72,6 +75,7 @@ final class AmpResponse implements ResponseInterface, StreamableInterface
 
         $info = &$this->info;
         $headers = &$this->headers;
+        $pendingSize = &$this->pendingSize;
         $canceller = new DeferredCancellation();
         $handle = &$this->handle;
 
@@ -120,11 +124,17 @@ final class AmpResponse implements ResponseInterface, StreamableInterface
         $this->canary = new Canary(static function () use ($canceller, $multi, $id) {
             $canceller->cancel();
             $multi->openHandles[$id]?->isComplete() || $multi->openHandles[$id]?->complete();
-            unset($multi->openHandles[$id], $multi->handlesActivity[$id]);
+            $paused = $multi->pausedResponses[$id] ?? null;
+            unset($multi->openHandles[$id], $multi->handlesActivity[$id], $multi->pausedResponses[$id], $multi->streamingResponses[$id]);
+            $paused?->complete();
         });
 
-        EventLoop::queue(static function () use ($request, $multi, $id, &$info, &$headers, $canceller, &$options, $onProgress, &$handle, $logger, &$pauseExpiry) {
-            self::generateResponse($request, $multi, $id, $info, $headers, $canceller, $options, $onProgress, $handle, $logger, $pauseExpiry);
+        EventLoop::queue(static function () use ($request, $multi, $id, &$info, &$headers, $canceller, &$options, $onProgress, &$handle, $logger, &$pauseExpiry, &$pendingSize) {
+            if (!isset($multi->openHandles[$id])) {
+                return;
+            }
+
+            self::generateResponse($request, $multi, $id, $info, $headers, $canceller, $options, $onProgress, $handle, $logger, $pauseExpiry, $pendingSize);
         });
     }
 
@@ -167,6 +177,18 @@ final class AmpResponse implements ResponseInterface, StreamableInterface
      */
     private static function perform(ClientState $multi, ?array $responses = null): void
     {
+        $responses ??= [];
+        if (\count($responses) !== \count($multi->streamingResponses) || (1 === \count($responses) ? !isset($multi->streamingResponses[array_key_first($responses)]) : array_diff_key($responses, $multi->streamingResponses))) {
+            $multi->streamingResponses = array_fill_keys(array_keys($responses), true);
+        }
+
+        foreach ($multi->pausedResponses as $id => $deferred) {
+            if (!($multi->handlesActivity[$id] ?? []) || !isset($multi->streamingResponses[$id])) {
+                unset($multi->pausedResponses[$id]);
+                $deferred->complete();
+            }
+        }
+
         if ($responses) {
             foreach ($responses as $response) {
                 try {
@@ -180,6 +202,9 @@ final class AmpResponse implements ResponseInterface, StreamableInterface
                 }
             }
         }
+
+        // Set last, as an "on_progress" callback can stream other responses of the same client
+        $multi->streamingResponses = array_fill_keys(array_keys($responses ?? []), true);
     }
 
     /**
@@ -191,8 +216,11 @@ final class AmpResponse implements ResponseInterface, StreamableInterface
         $id = EventLoop::delay($timeout, $delay->complete(...));
         $futures = [$delay->getFuture()];
 
-        foreach ($multi->openHandles as $deferred) {
-            $futures[] = $deferred->getFuture();
+        // Waiting on every open response would wake each concurrent stream on any activity of the client
+        foreach ($multi->streamingResponses as $responseId => $_) {
+            if (isset($multi->openHandles[$responseId])) {
+                $futures[] = $multi->openHandles[$responseId]->getFuture();
+            }
         }
 
         awaitFirst($futures);
@@ -207,9 +235,13 @@ final class AmpResponse implements ResponseInterface, StreamableInterface
         return 1;
     }
 
-    private static function generateResponse(Request $request, AmpClientState $multi, string $id, array &$info, array &$headers, DeferredCancellation $canceller, array &$options, \Closure $onProgress, &$handle, ?LoggerInterface $logger, float &$pauseExpiry): void
+    private static function generateResponse(Request $request, AmpClientState $multi, string $id, array &$info, array &$headers, DeferredCancellation $canceller, array &$options, \Closure $onProgress, &$handle, ?LoggerInterface $logger, float &$pauseExpiry, int &$pendingSize): void
     {
         $request->setInformationalResponseHandler(static function (Response $response) use ($multi, $id, &$info, &$headers) {
+            if (!isset($multi->openHandles[$id])) {
+                return;
+            }
+
             self::addResponseHeaders($response, $info, $headers);
             $multi->handlesActivity[$id][] = new InformationalChunk($response->getStatus(), $response->getHeaders());
             $multi->openHandles[$id]->complete();
@@ -225,6 +257,10 @@ final class AmpResponse implements ResponseInterface, StreamableInterface
             }
 
             $options = null;
+
+            if (!isset($multi->openHandles[$id])) {
+                return;
+            }
 
             $multi->handlesActivity[$id][] = new FirstChunk();
 
@@ -242,30 +278,47 @@ final class AmpResponse implements ResponseInterface, StreamableInterface
             $body = $response->getBody();
 
             while (true) {
-                if (!isset($multi->openHandles[$id])) {
-                    return;
-                }
-
                 $multi->openHandles[$id]->complete();
                 $multi->openHandles[$id] = new DeferredFuture();
+
+                if ($pendingSize >= self::MAX_PENDING_SIZE && isset($multi->streamingResponses[$id])) {
+                    $multi->pausedResponses[$id] = $deferred = new DeferredFuture();
+                    $deferred->getFuture()->await();
+
+                    if (!isset($multi->openHandles[$id])) {
+                        return;
+                    }
+                }
 
                 if (0 < $pause = $pauseExpiry - hrtime(true) / 1E9) {
                     delay($pause, true, $canceller->getCancellation());
                 }
 
-                if (null === $data = $body->read()) {
+                $data = $body->read();
+
+                if (!isset($multi->openHandles[$id])) {
+                    return;
+                }
+
+                if (null === $data) {
                     break;
                 }
 
                 $info['size_download'] += \strlen($data);
                 $multi->handlesActivity[$id][] = $data;
+                $pendingSize += \strlen($data);
             }
 
+            // HTTP/2 completes the future with a Trailers object, HTTP/1.1 with the header array itself
+            $trailers = $response->getTrailers()->await();
+            $info['trailers'] = $trailers instanceof Trailers ? $trailers->getHeaders() : $trailers;
             $multi->handlesActivity[$id][] = null;
             $multi->handlesActivity[$id][] = null;
         } catch (\Throwable $e) {
-            $multi->handlesActivity[$id][] = null;
-            $multi->handlesActivity[$id][] = $e;
+            if (isset($multi->openHandles[$id])) {
+                $multi->handlesActivity[$id][] = null;
+                $multi->handlesActivity[$id][] = $e;
+            }
         } finally {
             $info['download_content_length'] = $info['size_download'];
 
@@ -310,7 +363,7 @@ final class AmpResponse implements ResponseInterface, StreamableInterface
                 return $response;
             }
 
-            if (0 >= $options['max_redirects'] || $info['redirect_count'] >= $options['max_redirects']) {
+            if (0 >= $options['max_redirects'] || $info['redirect_count'] >= $options['max_redirects'] || ('http:' === $location['scheme'] && 'https:' === $previousUrl['scheme'])) {
                 return $response;
             }
 

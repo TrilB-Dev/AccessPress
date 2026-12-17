@@ -1,7 +1,6 @@
-document.addEventListener('DOMContentLoaded', () => {
+const initializePluginSettings = () => {
     const root = document;
-    const config = window.accesspressSettingsTabs;
-    if (!config) return;
+    const config = window.accesspressSettingsTabs || window.accesspressManager || {};
 
     //
     // --- MODAL HANDLING (Bootstrap-native) ---
@@ -19,7 +18,6 @@ document.addEventListener('DOMContentLoaded', () => {
             shownModal.style.removeProperty('display');
             shownModal.removeAttribute('aria-modal');
             shownModal.removeAttribute('role');
-            shownModal.setAttribute('aria-hidden', 'true');
         });
     };
 
@@ -30,7 +28,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const instance = bootstrap.Modal.getInstance(modal) || new bootstrap.Modal(modal);
         return new Promise((resolve) => {
+            let finished = false;
             const finish = () => {
+                if (finished) {
+                    return;
+                }
+                finished = true;
                 root.querySelectorAll('.modal-backdrop').forEach((backdrop) => backdrop.remove());
                 document.body.classList.remove('modal-open');
                 document.body.style.removeProperty('overflow');
@@ -48,9 +51,7 @@ document.addEventListener('DOMContentLoaded', () => {
             instance.hide();
 
             setTimeout(() => {
-                if (!modal.classList.contains('show')) {
-                    finish();
-                }
+                finish();
             }, 300);
         });
     };
@@ -95,76 +96,225 @@ document.addEventListener('DOMContentLoaded', () => {
         const enabled = toggle.checked;
         toggle.disabled = true;
 
-        const body = new URLSearchParams({
-            action: 'accesspress_toggle_plugin',
-            nonce: config.pluginNonce,
+        window.AccessPressAjax.request({
+            route: 'plugins/toggle',
+            nonce: config.restNonce || config.pluginNonce || config.nonce || '',
             slug: toggle.dataset.pluginSlug || '',
-            enabled: enabled ? '1' : '0'
-        });
-
-        fetch(config.ajaxUrl, {
+            enabled: enabled ? '1' : '0',
             method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
-            body
         })
-        .then((response) => response.json())
-        .then((response) => {
-            if (!response.success) throw new Error('Unable to save plugin state');
-        })
-        .catch(() => {
-            toggle.checked = !enabled;
-        })
-        .finally(() => {
-            toggle.disabled = false;
-        });
+            .catch(() => {
+                toggle.checked = !enabled;
+            })
+            .finally(() => {
+                toggle.disabled = false;
+            });
     };
 
     //
     // --- SAVE PLUGIN SETTINGS ---
     //
 
-    const savePluginSettings = (button) => {
-        const modal = button.closest('.accesspress-plugin-settings-modal');
-        const form = modal?.querySelector('[data-plugin-settings-form]');
-        if (!modal || !form) return;
+    const debugLog = (...args) => {
+        if (typeof console !== 'undefined') {
+            console.log('[AccessPress]', ...args);
+        }
+    };
 
-        setButtonSaving(button);
+    const savePluginSettings = (source) => {
+        const button = source instanceof HTMLElement ? source : null;
+        const modal = button ? button.closest('.accesspress-plugin-settings-modal') : source?.closest?.('.accesspress-plugin-settings-modal');
+        const form = button ? button.form || modal?.querySelector('[data-plugin-settings-form]') : source instanceof HTMLFormElement ? source : modal?.querySelector('[data-plugin-settings-form]');
 
-        const body = new URLSearchParams(new FormData(form));
-        body.set('action', 'accesspress_save_plugin_settings');
-        body.set('nonce', config.pluginSettingsNonce);
-        body.set('slug', form.dataset.pluginSlug || '');
+        if (!modal || !form) {
+            debugLog('savePluginSettings: missing modal or form', { source, modal: !!modal, form: !!form });
+            return;
+        }
+        if (!window.AccessPressAjax || typeof window.AccessPressAjax.request !== 'function') {
+            console.error('[AccessPress] savePluginSettings: AccessPressAjax is not loaded');
+            showPluginNotice('Plugin settings could not be submitted because the request client was not loaded.');
+            return;
+        }
 
-        fetch(config.ajaxUrl, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
-            body
-        })
-        .then((response) => response.json())
-        .then((response) => {
-            if (!response.success) {
-                const error = new Error(response.data?.message || 'Unable to save plugin settings');
-                error.alert = response.data?.alert;
-                throw error;
+        const saveButton = button || modal.querySelector('[data-plugin-settings-save]');
+        if (saveButton) {
+            setButtonSaving(saveButton);
+        }
+
+        debugLog('savePluginSettings: starting save', {
+            slug: form.dataset.pluginSlug || '',
+            action: 'accesspress_save_plugin_settings',
+        });
+
+        const formData = new FormData(form);
+        const payload = Object.fromEntries(formData.entries());
+        const settings = {};
+
+        for (const [key, value] of formData.entries()) {
+            if (!key.startsWith('settings[') && !key.startsWith('plugin_settings[')) {
+                continue;
             }
-            return closePluginModal(modal).then(() => {
-                window.location.reload();
+
+            const match = key.match(/^settings\[([^\]]+)\](?:\[\])?$|^plugin_settings\[([^\]]+)\](?:\[\])?$/);
+            if (!match) {
+                continue;
+            }
+
+            const fieldName = (match[1] || match[2] || '').trim();
+            if (!fieldName) {
+                continue;
+            }
+
+            if (key.endsWith('[]')) {
+                if (!Array.isArray(settings[fieldName])) {
+                    settings[fieldName] = [];
+                }
+                settings[fieldName].push(value);
+            } else if (Object.prototype.hasOwnProperty.call(settings, fieldName)) {
+                const existing = settings[fieldName];
+                const isBooleanDuplicate =
+                    (existing === '0' || existing === '1' || existing === true || existing === false)
+                    && (value === '0' || value === '1');
+                if (isBooleanDuplicate) {
+                    settings[fieldName] = existing === '1' || existing === true || value === '1' ? '1' : '0';
+                } else if (!Array.isArray(existing)) {
+                    settings[fieldName] = [existing, value];
+                } else {
+                    existing.push(value);
+                }
+            } else {
+                settings[fieldName] = value;
+            }
+        }
+
+        debugLog('savePluginSettings: parsed payload', { formDataKeys: Object.keys(payload), settings });
+
+        debugLog('savePluginSettings: sending request', {
+            route: 'plugins/settings',
+            slug: form.dataset.pluginSlug || '',
+            settings
+        });
+
+        window.AccessPressAjax.request({
+            route: 'plugins/settings',
+            nonce: config.restNonce || config.pluginSettingsNonce || config.nonce || '',
+            slug: form.dataset.pluginSlug || '',
+            settings,
+            plugin_settings: settings,
+            method: 'POST',
+        })
+            .then(() => {
+                debugLog('savePluginSettings: response received');
+                return closePluginModal(modal).then(() => {
+                    window.location.reload();
+                });
+            })
+            .catch((error) => {
+                console.error('[AccessPress] savePluginSettings: failed', error);
+                if (saveButton) {
+                    resetSavingButton(saveButton);
+                }
+                if (error && error.message) {
+                    showPluginNotice(error.message);
+                }
+            })
+            .finally(() => {
+                if (saveButton) {
+                    resetSavingButton(saveButton);
+                }
             });
-        })
-        .catch((error) => {
-            resetSavingButton(button);
-            showPluginNotice(error.alert);
-        })
-        .finally(() => {
-            resetSavingButton(button);
+    };
+
+    const getScopeControl = (field, key) => {
+        const scopes = [field.closest('form'), document];
+        for (const scope of scopes) {
+            if (!scope) continue;
+            const candidates = scope.querySelectorAll('[name]');
+            for (const candidate of candidates) {
+                const name = candidate.getAttribute('name') || '';
+                if (name === key || name === `settings[${key}]`) {
+                    return candidate;
+                }
+            }
+        }
+
+        return null;
+    };
+
+    const getFormControlValue = (control) => {
+        if (!control) {
+            return '';
+        }
+
+        if (control.type === 'checkbox') {
+            return control.checked ? '1' : '0';
+        }
+
+        if (control.type === 'radio') {
+            const checked = control.form?.querySelector(`input[name="${control.name}"]:checked`);
+            return checked ? String(checked.value ?? '') : '';
+        }
+
+        return String(control.value ?? '');
+    };
+
+    const matchesSingleRule = (field, key, expected) => {
+        const input = getScopeControl(field, key);
+        const actual = getFormControlValue(input);
+
+        if (Array.isArray(expected)) {
+            return expected.some((candidate) => String(candidate) === actual);
+        }
+
+        return String(expected ?? '') === actual;
+    };
+
+    const matchesCondition = (field, ruleSet) => {
+        if (!ruleSet || typeof ruleSet !== 'object') {
+            return true;
+        }
+
+        if (Array.isArray(ruleSet)) {
+            if (ruleSet.length === 0) {
+                return true;
+            }
+
+            return ruleSet.some((item) => matchesCondition(field, item));
+        }
+
+        return Object.entries(ruleSet).every(([key, expected]) => matchesSingleRule(field, key, expected));
+    };
+
+    const applyConditionalFieldVisibility = () => {
+        root.querySelectorAll('[data-accesspress-visible-when], [data-accesspress-required-when]').forEach((field) => {
+            const visibleRule = field.dataset.accesspressVisibleWhen ? JSON.parse(field.dataset.accesspressVisibleWhen) : null;
+            const requiredRule = field.dataset.accesspressRequiredWhen ? JSON.parse(field.dataset.accesspressRequiredWhen) : null;
+            const visible = matchesCondition(field, visibleRule) || !visibleRule;
+            const required = matchesCondition(field, requiredRule) || !requiredRule;
+            const showField = visible && required;
+
+            field.style.display = showField ? '' : 'none';
+            field.hidden = !showField;
+
+            field.querySelectorAll('input, select, textarea, button').forEach((input) => {
+                input.disabled = !showField;
+            });
         });
     };
 
     //
     // --- EVENT LISTENERS ---
     //
+
+    root.addEventListener('submit', (event) => {
+        const form = event.target.closest?.('[data-plugin-settings-form]');
+        if (!form) {
+            return;
+        }
+
+        event.preventDefault();
+        savePluginSettings(form);
+    }, true);
 
     root.addEventListener('click', (event) => {
         // Open modal
@@ -185,6 +335,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // Save settings
         const save = event.target.closest?.('[data-plugin-settings-save]');
         if (save) {
+            event.preventDefault();
             savePluginSettings(save);
         }
     }, true);
@@ -194,8 +345,27 @@ document.addEventListener('DOMContentLoaded', () => {
         if (toggle) {
             togglePlugin(toggle);
         }
+
+        const target = event.target;
+        const fieldName = target && target.getAttribute ? target.getAttribute('name') : '';
+        if (fieldName && (fieldName.startsWith('settings[') || fieldName === 'fontawesome_type')) {
+            applyConditionalFieldVisibility();
+        }
     }, true);
-});
 
+    root.addEventListener('input', (event) => {
+        const target = event.target;
+        const fieldName = target && target.getAttribute ? target.getAttribute('name') : '';
+        if (fieldName && (fieldName.startsWith('settings[') || fieldName === 'fontawesome_type')) {
+            applyConditionalFieldVisibility();
+        }
+    }, true);
 
+    applyConditionalFieldVisibility();
+};
 
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initializePluginSettings, { once: true });
+} else {
+    initializePluginSettings();
+}
